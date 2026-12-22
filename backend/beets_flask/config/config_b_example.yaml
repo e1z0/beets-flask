@@ -28,6 +28,8 @@ plugins: [
     ]
 
 directory: /music/imported
+# Allow concurrent preview workers to wait briefly for library writes.
+timeout: 30
 # library: /config/beets/library.db # default location in the container
 
 import:
@@ -35,7 +37,7 @@ import:
     copy: yes
     write: yes
     log: /music/last_beets_imports.log
-    quiet_fallback: skip
+    quiet_fallback: skip # use asis to import weak/unmatched audio with existing tags
     detail: yes
     duplicate_action: ask # ask|skip|merge|keep|remove
 
@@ -127,3 +129,7 @@ musicbrainz:
         deezer: yes
         beatport: yes
         tidal: yes
+
+# Configure fields before enabling automatic tag removal.
+zero:
+    auto: no

@@ -6,6 +6,8 @@ This allows us to keep track of the import state and communicate it to the front
 from __future__ import annotations
 
 import itertools
+import os
+import time
 from collections.abc import Callable, Generator
 from datetime import datetime
 from functools import wraps
@@ -33,7 +35,9 @@ from beets.importer.tasks import ImportTaskFactory
 from beets.util import MoveOperation, bytestring_path, displayable_path
 from beets.util import pipeline as beets_pipeline
 
-from beets_flask import log
+from beets_flask import job_progress, log
+from beets_flask.disk import is_audio_file
+from beets_flask.filesystem import cleanup_moved_sources, is_ignored
 from beets_flask.server.exceptions import (
     NoCandidatesFoundException,
     NotImportedException,
@@ -321,6 +325,49 @@ def mutator_stage(
 # --------------------------------- Producer --------------------------------- #
 
 
+class AudioImportTaskFactory(ImportTaskFactory):
+    """Read metadata only from supported, non-ignored audio paths."""
+
+    def paths(self):
+        job_progress.update(
+            force=True, stage="Discovering audio", current_file=None, phase="scan"
+        )
+        groups = []
+        for directories, paths in super().paths():
+            audio = [
+                path
+                for path in paths
+                if is_audio_file(os.fsdecode(path))
+                and not is_ignored(os.fsdecode(path))
+            ]
+            if audio:
+                groups.append((directories, audio))
+        job_progress.update(
+            force=True,
+            stage="Reading audio",
+            files_total=sum(len(paths) for _, paths in groups),
+            files_scanned=0,
+            files_valid=0,
+            files_unreadable=0,
+            scan_started_at=time.time(),
+            scan_seconds=0,
+            phase="scan",
+        )
+        yield from groups
+
+    def read_item(self, path):
+        decoded = os.fsdecode(path)
+        if not is_audio_file(decoded) or is_ignored(decoded):
+            return None
+        job_progress.update(force=True, current_file=decoded, stage="Reading audio")
+        started = time.monotonic()
+        item = super().read_item(path)
+        job_progress.increment("scan_seconds", time.monotonic() - started)
+        job_progress.increment("files_scanned")
+        job_progress.increment("files_valid" if item else "files_unreadable")
+        return item
+
+
 def read_tasks(
     session: BaseSession,
 ):
@@ -342,7 +389,7 @@ def read_tasks(
         return
 
     for toppath in session.paths:
-        task_factory = ImportTaskFactory(toppath, session)
+        task_factory = AudioImportTaskFactory(toppath, session)
         for task in task_factory.tasks():
             if isinstance(task, SentinelImportTask):
                 log.debug(f"Skipping {displayable_path(toppath)}")
@@ -538,6 +585,15 @@ def plugin_stage(
     if task.skip:
         return
 
+    if (
+        getattr(session, "preserve_fallback_tags", False)
+        and task.choice_flag is Action.ASIS
+    ):
+        log.debug(
+            "Preserving existing tags; skipping automatic enrichment %s", func.__name__
+        )
+        return
+
     log.debug(f"Running plugin stage {func.__name__}")
     func(session, task)
     log.debug(f"Finished plugin stage {func.__name__}")
@@ -583,31 +639,33 @@ def manipulate_files(
         if task.should_remove_duplicates:
             task.remove_duplicates(session.lib)
 
-        if session.config["copy"]:
+        if session.config["move"]:
+            operation = MoveOperation.MOVE
+        elif session.config["copy"]:
             operation = MoveOperation.COPY
-        # elif session.config["move"]:
-        #     operation = MoveOperation.MOVE
-        # elif session.config["link"]:
-        #     operation = MoveOperation.LINK
-        # elif session.config["hardlink"]:
-        #     operation = MoveOperation.HARDLINK
-        # elif session.config["reflink"] == "auto":
-        #     operation = MoveOperation.REFLINK_AUTO
-        # elif session.config["reflink"]:
-        #     operation = MoveOperation.REFLINK
-        # else:
-        #     operation = None
+        elif session.config["link"]:
+            operation = MoveOperation.LINK
+        elif session.config["hardlink"]:
+            operation = MoveOperation.HARDLINK
+        elif session.config["reflink"] == "auto":
+            operation = MoveOperation.REFLINK_AUTO
+        elif session.config["reflink"]:
+            operation = MoveOperation.REFLINK
         else:
-            log.warning(
-                "Beets-flask does not yet support other import modes than 'copy'. "
-                + "Please consider updating your config."
-            )
-            operation = MoveOperation.COPY
+            operation = None
 
+        job_progress.start_files(
+            [item.path for item in task.imported_items()], operation
+        )
         task.manipulate_files(session, operation, write=session.config["write"])
+        job_progress.update(
+            force=True, files_processed=len(task.imported_items()), phase="done"
+        )
 
     # Progress, cleanup, and event.
     task.finalize(session)
+    if session.config["move"] and not task.skip:
+        cleanup_moved_sources(task.old_paths or [])
 
     # Cleanup of duplicates. After successful import, we do not want the candidates
     # to have duplicate-info anymore. The reason is that if we undo the import,

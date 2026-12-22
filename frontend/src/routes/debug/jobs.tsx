@@ -5,6 +5,7 @@ import { createFileRoute } from '@tanstack/react-router';
 import { jobsQueryOptions, queuesQueryOptions } from '@/api/monitor';
 import { JSONPretty } from '@/components/common/debugging/json';
 import { PageWrapper } from '@/components/common/page';
+import { ProcessingStatus } from '@/components/monitor/processingStatus';
 
 export const Route = createFileRoute('/debug/jobs')({
     component: RouteComponent,
@@ -21,11 +22,11 @@ function RouteComponent() {
         <PageWrapper
             sx={{ gap: '1rem', display: 'flex', flexDirection: 'column' }}
         >
-            <Typography variant="h4">Debugging Jobs</Typography>
+            <Typography variant="h4">Processing status</Typography>
+            <ProcessingStatus />
             <Typography variant="body1">
-                This page is for debugging the redis jobs that are currently
-                running or queued. Was create to check if our live updates with
-                sockets are propagating and invalidate the correct queries.
+                Live file progress, queue counts, recent results, and worker
+                details.
             </Typography>
             <Button
                 onClick={async () => {
@@ -41,6 +42,7 @@ function RouteComponent() {
             <Typography variant="h5">Jobs</Typography>
             {jobs?.map((job) => (
                 <Box
+                    key={job.job_id}
                     sx={{ display: 'flex', flexDirection: 'row', gap: '1rem' }}
                 >
                     <JSONPretty {...job} />

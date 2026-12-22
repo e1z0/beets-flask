@@ -22,7 +22,7 @@ from beets_flask.database.models.states import (
     SessionState,
     SessionStateInDb,
 )
-from beets_flask.importer.progress import FolderStatus
+from beets_flask.importer.progress import FolderStatus, Progress
 from beets_flask.importer.session import (
     AddCandidatesSession,
     AutoImportSession,
@@ -73,6 +73,9 @@ def emit_update_on_job_change(job, connection, result, *args, **kwargs):
         return False
 
     try:
+        from beets_flask.job_progress import finish
+
+        finish(job, result)
         asyncio.run(
             send_status_update(
                 JobStatusUpdate(
@@ -554,7 +557,13 @@ async def run_import_auto(
     log.info(f"Auto Import task on {hash=} {path=}")
 
     with db_session_factory() as db_session:
-        s_state_live = _get_live_state_by_folder(hash, path, db_session)
+        s_state_live = _get_live_state_by_folder(
+            hash,
+            path,
+            db_session,
+            create_if_not_exists=get_config()["import"]["quiet_fallback"].get(str)
+            == "asis",
+        )
         i_session = AutoImportSession(
             s_state_live,
             import_threshold=import_threshold,
@@ -601,7 +610,14 @@ async def run_import_undo(hash: str, path: str, delete_files: bool):
     log.info(f"Import Undo task on {hash=} {path=}")
 
     with db_session_factory() as db_session:
-        s_state_live = _get_live_state_by_folder(hash, path, db_session)
+        # A move import can prune the entire source directory.
+        saved_state = SessionStateInDb.get_by_hash_and_path(
+            hash=hash, path=path, db_session=db_session
+        )
+        if saved_state is None:
+            raise InvalidUsageException(f"No import session found for {path}")
+        s_state_live = saved_state.to_live_state(new_folder=False)
+        db_session.expunge_all()
         i_session = UndoSession(s_state_live, delete_files=delete_files)
 
         try:
@@ -617,6 +633,15 @@ async def run_import_undo(hash: str, path: str, delete_files: bool):
 def _get_live_state_by_folder(
     hash: str, path: str, db_session: Session, create_if_not_exists=False
 ) -> SessionState:
+    saved_state = SessionStateInDb.get_by_hash_and_path(
+        hash=hash, path=path, db_session=db_session
+    )
+    if saved_state is not None and saved_state.progress == Progress.IMPORT_COMPLETED:
+        # A successful move may have removed the source tree entirely.
+        live_state = saved_state.to_live_state(new_folder=False)
+        db_session.expunge_all()
+        return live_state
+
     f_on_disk = FolderInDb.get_current_on_disk(hash, path)
     if hash != f_on_disk.hash:
         log.warning(

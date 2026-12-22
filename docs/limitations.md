@@ -21,10 +21,10 @@ The simple workaround is to place individual files in their own folder (or zip t
 See also:
 - [#186](https://github.com/pSpitzner/beets-flask/issues/186#issuecomment-3201103451)
 
-## Only the import option `copy` is supported
+## Import file operations and undo
 
-In order to provide an easy way to correct automatic imports that went wrong, it is easiest to only allow copies, because an undo would also require restoring file meta data.
-We are thinking about workarounds that add back the convenience of automatic deletion.
+Both `import.copy: yes` and `import.move: yes` are supported. Move takes precedence
+when both options are enabled. Files are organized under Beets' `directory` setting.
 
-See also:
-- [#193](https://github.com/pSpitzner/beets-flask/issues/193)
+Undo restores missing source files after a move. When file deletion is disabled,
+it retains the library files as well. Undo does not restore original metadata tags.

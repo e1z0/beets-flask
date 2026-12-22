@@ -114,6 +114,7 @@ class FFmpegStreamer:
         self._stderr_lines = []
         self.process = await asyncio.create_subprocess_exec(
             "ffmpeg",
+            "-nostdin",
             *ffmpeg_args,
             stdin=PIPE,
             stdout=PIPE,
@@ -257,55 +258,31 @@ async def cached_async_iterator(
         raise
 
 
-STREAMABLE_FORMATS = {"wav", "flac", "ogg", "pcm"}  # extend if needed
-CONTAINER_FORMATS = {"m4a", "mp4", "mov", "alac", "aac", "mp3"}  # require seek
-
-
 async def transcode_to_webm(file_path: str) -> AsyncIterator[bytes]:
-    """Transcode a file to mp3 using FFmpeg and stream it."""
+    """Transcode a seekable audio file to WebM without using command stdin."""
     ffmpeg_streamer = FFmpegStreamer()
-    ext = file_path.split(".")[-1].lower()
-
-    # This yields quite fast transcoding
-    # for me, might need a bit more benchmarking
-    # fmt: off
-    if ext in STREAMABLE_FORMATS:
-        await ffmpeg_streamer.start(*[
-            "-hide_banner",
-            "-loglevel", "error",
-            "-fflags", "nobuffer",
-            "-flush_packets", "0",
-            "-probesize", "32",
-            "-f", ext, "-i", "-",               # stdin input
-            "-vn", "-sn", "-dn",                # DROP video streams
-            "-preset", "ultrafast",             # Faster MP3 encoding
-            "-map_metadata", "-1",              # Skip all metadata
-            "-map", "0:a",                      # Map all audio streams
-            "-codec:a", "libopus",
-            "-b:a", "128k",
-            "-f", "webm",                        # Force MP3 format for stdout
-            "-",                                # Output to stdout
-        ])
-        # fmt: on
-        return ffmpeg_streamer.stream_file(file_path)
-    else:
-        await ffmpeg_streamer.start(*[
-            "-hide_banner",
-            "-loglevel", "error",
-            "-fflags", "nobuffer",
-            "-flush_packets", "0",
-            "-probesize", "32",
-            "-i", str(file_path),               # file input
-            "-vn", "-sn", "-dn",                # DROP video streams
-            "-preset", "ultrafast",             # Faster MP3 encoding
-            "-map_metadata", "-1",              # Skip all metadata
-            "-map", "0:a",                      # Map all audio streams
-            "-codec:a", "libopus",
-            "-b:a", "128k",
-            "-f", "webm",                        # Force MP3 format for stdout
-            "-",                                # Output to stdout
-        ])
-    return ffmpeg_streamer.stream_file(file_path)
+    await ffmpeg_streamer.start(
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(file_path),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-map_metadata",
+        "-1",
+        "-map",
+        "0:a:0",
+        "-codec:a",
+        "libopus",
+        "-b:a",
+        "128k",
+        "-f",
+        "webm",
+        "pipe:1",
+    )
+    return ffmpeg_streamer.stream_file(None)
 
 
 peaksCache = TTLCache(maxsize=128, ttl=60 * 60)  # 1 hour cache

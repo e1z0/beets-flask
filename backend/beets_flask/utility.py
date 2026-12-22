@@ -61,6 +61,14 @@ AUDIO_EXTENSIONS = (
     "asf",
     "aiff",
     "dsf",
+    "m4a",
+    "m4b",
+    "m4p",
+    "wav",
+    "aif",
+    "aifc",
+    "wma",
+    "oga",
 )
 
 

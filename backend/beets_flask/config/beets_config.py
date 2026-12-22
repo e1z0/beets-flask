@@ -34,6 +34,7 @@ from beets.plugins import _instances as plugin_instances
 from beets.plugins import get_plugin_names, load_plugins
 from confuse import YamlSource
 
+from beets_flask.filesystem import SYNOLOGY_IGNORES
 from beets_flask.logger import log
 
 
@@ -140,6 +141,16 @@ class InteractiveBeetsConfig(BeetsConfig, metaclass=Singleton):
         # Inserts user config at highest priority
         log.debug(f"Reading beets-flask config from {ib_config_path}")
         self.set(YamlSource(ib_config_path, default=False))
+
+        # Synology housekeeping directories must also be excluded by Beets itself.
+        self["ignore"] = list(
+            dict.fromkeys(
+                [
+                    *self["ignore"].as_str_seq(),
+                    *SYNOLOGY_IGNORES,
+                ]
+            )
+        )
 
         # add placeholders for required keys if they are not configured,
         # so the docker container starts and can show some help.

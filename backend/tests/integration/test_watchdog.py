@@ -85,3 +85,133 @@ async def test_watchdog(preview_autotag, mp_en):
     await asyncio.sleep(1)
     assert task_2.done(), "Task should be done after debounce time"
     assert mp_en[0][0] == (inbox_path / "album").resolve()
+
+
+@pytest.mark.parametrize("name", ["#recycle", "@eaDir", "@SynoEAStream"])
+async def test_ignored_tree_never_triggers_autotag(tmp_path, name):
+    from watchdog.events import FileCreatedEvent
+
+    from beets_flask.watchdog.inbox import auto_tag
+
+    path = tmp_path / name / "album" / "track.mp3"
+    handler = InboxHandler(debounce_window=0)
+    with (
+        mock.patch(
+            "beets_flask.watchdog.inbox.send_status_update", new_callable=mock.AsyncMock
+        ) as status,
+        mock.patch("beets_flask.watchdog.inbox.get_inbox_for_path") as inbox,
+    ):
+        await handler.on_any_event(FileCreatedEvent(str(path)))
+        await auto_tag(path.parent)
+        status.assert_not_awaited()
+        inbox.assert_not_called()
+        assert not handler.debounce
+
+
+async def test_video_changes_do_not_trigger_music_import(tmp_path):
+    from watchdog.events import FileCreatedEvent
+
+    handler = InboxHandler(debounce_window=0)
+    movie = tmp_path / "movie.mkv"
+    movie.touch()
+    with mock.patch(
+        "beets_flask.watchdog.inbox.send_status_update", new_callable=mock.AsyncMock
+    ) as status:
+        await handler.on_any_event(FileCreatedEvent(str(movie)))
+        status.assert_not_awaited()
+        assert not handler.debounce
+
+
+async def test_startup_scan_does_not_duplicate_restored_queue(
+    preview_autotag, monkeypatch
+):
+    from fakeredis import FakeStrictRedis
+    from rq import Queue
+
+    from beets_flask import redis as backend_redis
+    from beets_flask.watchdog import inbox as inbox_module
+
+    path = Path(str(get_config()["gui"]["inbox"]["folders"]["inbox1"]["path"].get()))
+    queue = Queue(connection=FakeStrictRedis(), is_async=True)
+    job = queue.enqueue("builtins.str", "unused")
+    job.meta["folder_path"] = str(path)
+    job.save_meta()
+    monkeypatch.setattr(backend_redis, "preview_queue", queue)
+    monkeypatch.setattr(inbox_module, "all_album_folders", lambda *args: [path])
+    monkeypatch.setattr(inbox_module, "AIOWatchdog", mock.Mock())
+    monkeypatch.setattr(inbox_module.signal, "signal", mock.Mock())
+    with mock.patch.object(inbox_module.asyncio, "create_task") as create:
+        inbox_module.register_inboxes()
+        create.assert_not_called()
+
+
+async def test_disappeared_debounced_folder_is_skipped(preview_autotag):
+    from beets_flask.watchdog.inbox import auto_tag
+
+    config = get_config()
+    root = Path(config["gui"]["inbox"]["folders"]["inbox1"]["path"].get())
+    with mock.patch(
+        "beets_flask.watchdog.inbox.enqueue", new_callable=mock.AsyncMock
+    ) as enqueue:
+        await auto_tag(root / "moved-away")
+        enqueue.assert_not_awaited()
+
+
+async def test_auto_fallback_retries_blocked_album_without_duplicate_work(
+    preview_autotag, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from beets_flask.importer.progress import Progress
+    from beets_flask.watchdog import inbox as module
+
+    config = get_config()
+    config["import"]["quiet_fallback"] = "asis"
+    root = Path(config["gui"]["inbox"]["folders"]["inbox1"]["path"].get())
+    folder = root / "album"
+    folder.mkdir()
+    view = SimpleNamespace(
+        full_path=str(folder), path=folder, hash="same", is_album=True
+    )
+    saved = SimpleNamespace(folder_hash="same", progress=Progress.PREVIEW_COMPLETED)
+    monkeypatch.setattr(module, "fs_item_from_path", lambda *args: view)
+    monkeypatch.setattr(
+        module.SessionStateInDb, "get_by_hash_and_path", lambda **kwargs: saved
+    )
+    pending = set()
+    monkeypatch.setattr(module, "pending_inbox_paths", lambda: pending)
+    enqueue = mock.AsyncMock()
+    monkeypatch.setattr(module, "enqueue", enqueue)
+    await module.auto_tag(folder, inbox_kind="auto")
+    enqueue.assert_awaited_once()
+    # A queued parent batch already includes this album.
+    pending.add(str(root))
+    await module.auto_tag(folder, inbox_kind="auto")
+    enqueue.assert_awaited_once()
+
+
+async def test_startup_only_enqueues_topmost_audio_directory(
+    preview_autotag, monkeypatch
+):
+    from beets_flask.watchdog import inbox as module
+
+    root = Path(get_config()["gui"]["inbox"]["folders"]["inbox1"]["path"].get())
+    child = root / "nested"
+    child.mkdir()
+    monkeypatch.setattr(
+        module, "get_inboxes", lambda: [{"path": str(root), "autotag": "preview"}]
+    )
+    monkeypatch.setattr(module, "all_album_folders", lambda *args: [child, root])
+    monkeypatch.setattr(module, "pending_inbox_paths", lambda: set())
+    monkeypatch.setattr(module, "AIOWatchdog", mock.Mock())
+    monkeypatch.setattr(module.signal, "signal", mock.Mock())
+    coroutines = []
+    monkeypatch.setattr(
+        module.asyncio, "create_task", lambda coro: coroutines.append(coro)
+    )
+    module.register_inboxes()
+    try:
+        assert len(coroutines) == 1
+    finally:
+        for coro in coroutines:
+            coro.close()

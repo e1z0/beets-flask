@@ -117,3 +117,27 @@ class TestDeleteEndpoint(SendStatusMockMixin):
             data["message"]
             == "Folder hash does not match the current folder hash! Please refresh your hashes before deleting!"
         )
+
+
+async def test_inbox_routes_only_show_music(client, tmp_path, monkeypatch):
+    album = tmp_path / "album"
+    album.mkdir()
+    (album / "track.mp3").touch()
+    (album / "clip.mp4").touch()
+    (album / "cover.jpg").touch()
+    (tmp_path / "movie.mkv").touch()
+    monkeypatch.setattr(
+        "beets_flask.server.routes.inbox.get_inbox_folders", lambda: [str(tmp_path)]
+    )
+    response = await client.get("/api_v1/inbox/tree")
+    assert response.status_code == 200
+    tree = await response.get_json()
+    assert [Path(child["full_path"]).name for child in tree[0]["children"]] == ["album"]
+    response = await client.post(
+        "/api_v1/inbox/folder", json={"folder_paths": [str(album)]}
+    )
+    assert response.status_code == 200
+    folder = await response.get_json()
+    assert [Path(child["full_path"]).name for child in folder["children"]] == [
+        "track.mp3"
+    ]

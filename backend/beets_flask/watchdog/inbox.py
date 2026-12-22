@@ -4,6 +4,7 @@ import signal
 from collections import OrderedDict
 from pathlib import Path
 
+from rq.job import Job
 from watchdog.events import FileMovedEvent, FileSystemEvent
 from watchdog.observers.polling import PollingObserver
 
@@ -13,8 +14,12 @@ from beets_flask.database.models.states import SessionStateInDb
 from beets_flask.disk import (
     album_folders_from_track_paths,
     all_album_folders,
+    archive_has_audio,
     fs_item_from_path,
+    is_audio_file,
 )
+from beets_flask.filesystem import is_ignored
+from beets_flask.importer.progress import Progress
 from beets_flask.invoker import enqueue
 from beets_flask.logger import log
 from beets_flask.server.websocket.status import FileSystemUpdate, send_status_update
@@ -81,19 +86,52 @@ def register_inboxes(timeout: float = 2.5, debounce: float = 30) -> AIOWatchdog 
     signal.signal(signal.SIGQUIT, lambda s, f: watchdog.stop())
 
     # user would expect autotagging inboxes to automatically scan on first launch
+    startup_limit = asyncio.Semaphore(2)
+
     async def auto_tag_wait_for_workers(f: Path):
         # HACK: checking if redis is ready was not trivial enough, so we just wait a bit.
         await asyncio.sleep(10)
-        await auto_tag(f)
+        async with startup_limit:
+            await auto_tag(f)
+
+    # Keep work restored from Redis across a restart; do not enqueue each
+    # pending album a second time during the startup scan.
+    pending_paths = pending_inbox_paths()
 
     auto_inboxes = [i for i in _inboxes if i.get("autotag", None)]
 
     for inbox in auto_inboxes:
-        album_folders = all_album_folders(inbox["path"])
+        album_folders = sorted(
+            all_album_folders(inbox["path"]), key=lambda path: len(path.parts)
+        )
+        # A directory import already visits its nested audio directories.
+        # Archives are separate import tasks and must still be scheduled.
+        roots = []
         for f in album_folders:
-            asyncio.create_task(auto_tag_wait_for_workers(f))
+            if f.is_dir() and any(f.is_relative_to(parent) for parent in roots):
+                continue
+            if f.is_dir():
+                roots.append(f)
+
+            if str(f) not in pending_paths:
+                asyncio.create_task(auto_tag_wait_for_workers(f))
 
     return watchdog
+
+
+def pending_inbox_paths() -> set[str]:
+    """Include running and dependent jobs when deduplicating inbox work."""
+    from beets_flask import redis as backend_redis
+
+    paths = set()
+    for queue in (backend_redis.preview_queue, backend_redis.import_queue):
+        ids = set(queue.job_ids)
+        ids.update(queue.started_job_registry.get_job_ids())
+        ids.update(queue.deferred_job_registry.get_job_ids())
+        for job in Job.fetch_many(list(ids), connection=queue.connection):
+            if job and job.meta.get("folder_path"):
+                paths.add(job.meta["folder_path"])
+    return paths
 
 
 class InboxHandler(AIOEventHandler):
@@ -111,7 +149,12 @@ class InboxHandler(AIOEventHandler):
             fullpath = str(event.dest_path)
         else:
             fullpath = str(event.src_path)
-        if os.path.basename(fullpath).startswith("."):
+        if is_ignored(fullpath):
+            return
+
+        if not event.is_directory and not (
+            is_audio_file(fullpath) or archive_has_audio(fullpath)
+        ):
             return
 
         # trigger cache clear and gui update of inbox directories
@@ -154,6 +197,9 @@ async def auto_tag(folder_path: Path, inbox_kind: str | None = None):
     kind: str, optional
         If None, the configured autotag kind from the inbox this folder is in will be used.
     """
+    if is_ignored(folder_path):
+        return
+
     inbox = get_inbox_for_path(folder_path)
     if inbox is None:
         log.error(f"Path {folder_path} is not in any inbox, skipping autotagging.")
@@ -180,7 +226,11 @@ async def auto_tag(folder_path: Path, inbox_kind: str | None = None):
             log.error(f"Unknown autotagging kind {inbox_kind} for {folder_path}")
             return
 
-    folder = fs_item_from_path(folder_path)
+    try:
+        folder = fs_item_from_path(folder_path)
+    except FileNotFoundError:
+        log.debug("Folder disappeared before autotagging: %s", folder_path)
+        return
     if not folder.is_album:
         log.info(f"Path {folder_path} is not an album folder, skipping autotagging.")
         return
@@ -189,13 +239,31 @@ async def auto_tag(folder_path: Path, inbox_kind: str | None = None):
     # if so, skip imports but update the previews.
     state = SessionStateInDb.get_by_hash_and_path(hash=None, path=folder.full_path)
 
-    should_enqueue = False
-    if state is None:
-        should_enqueue = True
-    else:
-        # keeps previews fresh when we have integrity warnings (i.e. content changed)
-        if enq_kind == invoker.EnqueueKind.PREVIEW and folder.hash != state.folder_hash:
-            should_enqueue = True
+    should_enqueue = state is None
+    if state is not None:
+        changed = folder.hash != state.folder_hash
+        if enq_kind == invoker.EnqueueKind.PREVIEW:
+            should_enqueue = changed
+        elif enq_kind == invoker.EnqueueKind.IMPORT_AUTO:
+            fallback = get_config()["import"]["quiet_fallback"].get(str) == "asis"
+            should_enqueue = changed or (
+                fallback and state.progress < Progress.IMPORT_COMPLETED
+            )
+
+    if should_enqueue and any(
+        folder.full_path == path
+        or (
+            folder.path.is_dir()
+            and Path(path).is_dir()
+            and (
+                folder.path.is_relative_to(path)
+                or Path(path).is_relative_to(folder.path)
+            )
+        )
+        for path in pending_inbox_paths()
+    ):
+        log.debug("Watchdog: work already pending for %s", folder.full_path)
+        return
 
     if should_enqueue:
         log.info(f"Watchdog: Enqueuing {folder.full_path} as {enq_kind.value}")

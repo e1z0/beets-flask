@@ -38,11 +38,12 @@ from typing import Any, Literal, TypedDict, TypeGuard, TypeVar
 import nest_asyncio
 from beets import autotag, importer, plugins
 from beets.ui import UserError, _open_library
-from beets.util import bytestring_path
+from beets.util import MoveOperation, bytestring_path, mkdirall
 from deprecated import deprecated
 
+from beets_flask import job_progress
 from beets_flask.config import get_config
-from beets_flask.disk import is_archive_file
+from beets_flask.disk import is_archive_file, is_audio_file
 from beets_flask.importer.progress import Progress, ProgressState
 from beets_flask.importer.types import (
     BeetsAlbum,
@@ -190,6 +191,7 @@ class BaseSession(importer.ImportSession, ABC):
     # attributes needed to create a beetsTag instance for our database
     # are contained in the associated SessionState -> TaskState -> CandidateStates
     state: SessionState
+    requires_source_path = True
 
     pipeline: AsyncPipeline[importer.ImportTask, Any] | None = None
     config_overlay: dict
@@ -202,7 +204,11 @@ class BaseSession(importer.ImportSession, ABC):
         state: SessionState,
         config_overlay: dict | None = None,
     ):
-        if not state.path.exists():
+        if (
+            self.requires_source_path
+            and state.progress != Progress.IMPORT_COMPLETED
+            and not state.path.exists()
+        ):
             raise FileNotFoundError(f"Path {state.path} does not exist.")
         if state.path.is_file() and not is_archive_file(state.path):
             raise ValueError(
@@ -292,6 +298,15 @@ class BaseSession(importer.ImportSession, ABC):
         task_state = self.state.get_task_state_for_task_raise(task)
 
         task_state.set_progress(progress)
+        state = task_state.progress
+        items = task.items
+        artist = (items[0].albumartist or items[0].artist) if items else ""
+        album = items[0].album if items else self.state.folder_path.name
+        job_progress.stage(
+            state.progress.value,
+            plugin=state.plugin_name,
+            album=f"{artist} — {album}" if artist else album,
+        )
 
     def get_task_progress(self, task: importer.ImportTask) -> ProgressState | None:
         """Get the progress of the task, via this sessions state."""
@@ -376,8 +391,21 @@ class BaseSession(importer.ImportSession, ABC):
         # For now, until we improve the upstream beets config logic,
         # adhere to importer.ImportSession convention and create a local copy
         # of the config.
+        if any(
+            not is_audio_file(Path(item.path.decode("utf-8")))
+            for task in self.state.tasks
+            for item in task.items
+        ):
+            raise UserError(
+                "This preview contains non-audio files. Refresh the preview before importing."
+            )
+
         config = get_config()
         self.set_config(config["import"])
+        job_progress.register_file_events()
+        job_progress.update(
+            force=True, stage="Starting", folder=str(self.state.folder_path)
+        )
 
         # TODO: check some config values. that are not compatible with our code.
         self.pipeline = AsyncPipeline(start_tasks=read_tasks(self))
@@ -388,10 +416,6 @@ class BaseSession(importer.ImportSession, ABC):
         log.info(f"Running {self.__class__.__name__} on state<{self.state.id=}>.")
         log.debug(f"Running {len(self.pipeline.stages)} stages.")
 
-        # reset exception state
-        # TODO: To clear or not to clear,
-        # exception hierarchy and own table for exceptions/warnings
-        # self.state.exc = None
         plugins.send("import_begin", session=self)
         try:
             assert self.pipeline is not None
@@ -407,6 +431,7 @@ class BaseSession(importer.ImportSession, ABC):
             self.state.exc = to_serialized_exception(e)
             raise e
 
+        self.state.exc = None
         log.info(f"Completed {self.__class__.__name__} on state<{self.state.id=}>.")
         return self.state
 
@@ -493,6 +518,9 @@ class PreviewSession(BaseSession):
         task.lookup_candidates(search_ids)
 
         if len(task.candidates) == 0:
+            if self.get_config_value("import.quiet_fallback", str) == "asis":
+                log.info("No metadata match; keeping existing tags for %s", task.paths)
+                return
             raise NoCandidatesFoundException(persist_in_db=True)
 
         # Update our state
@@ -691,15 +719,19 @@ class ImportSession(BaseSession):
         )
 
     async def run_async(self) -> SessionState:
-        # only allow import sessions to run on preview states (not other import states)
+        # Repeated requests must not replace a successful import with an error.
         if self.state.progress == Progress.IMPORT_COMPLETED:
-            log.error(
-                f"Cannot run {self.__class__.__name__} from states that already "
-                + f"completed an import. (i.e. other imports) [{self.state.progress}]"
+            if (
+                self.state.exc
+                and self.state.exc.get("message")
+                == "Cannot redo imports. Try undo and/or retag!"
+            ):
+                self.state.exc = None
+            log.info(
+                "Import already completed for session %s; skipping repeated request",
+                self.state.id,
             )
-            e = UserError("Cannot redo imports. Try undo and/or retag!")
-            self.state.exc = to_serialized_exception(e)
-            raise e
+            return self.state
         elif self.state.progress > Progress.PREVIEW_COMPLETED:
             log.warning(
                 f"Resetting state from {self.state.progress} to PREVIEW_COMPLETED for "
@@ -936,11 +968,12 @@ class AutoImportSession(ImportSession):
 
     The default threshold is 0.04, so that a "96% match or better" will be imported.
 
-    Raises a `NotImportedException` if the match quality is worse than the threshold,
-    stopping the pipeline.
+    Below-threshold or missing matches use existing tags when
+    import.quiet_fallback is "asis"; otherwise they stop for review.
     """
 
     import_threshold: float
+    preserve_fallback_tags = True
 
     def __init__(
         self,
@@ -976,49 +1009,64 @@ class AutoImportSession(ImportSession):
     def stages(self):
         stages = super().stages
         stages.insert(before="user_query", stage=match_threshold(self))
+        if (
+            not self.state.tasks
+            and self.get_config_value("import.quiet_fallback", str) == "asis"
+        ):
+            stages.insert(before="match_threshold", stage=group_albums(self))
         return stages
 
     def match_threshold(self, task: importer.ImportTask):
-        """Check if the match quality is good enough to import.
-
-        Returns true if candidates were found, and the match quality is better than
-        threshlold.
-
-        Note: What stops the pipeline is that we set task.choice to importer.action.SKIP,
-        or raise an exception.
-
-        Currently raising, as we do not have a dedicated progress for "not imported".
-
-        FIXME: Instead of adding a whole new stage, with progress and a session function,
-        we could simply extend the choose_match function. It's defined for the normal
-        import session, and gets called early in user_query.
-        (see #78)
-        """
+        """Select a confident complete match, or use the configured tag fallback."""
         try:
             task_state = self.state.get_task_state_for_task(task)
             distance = float(task_state.best_candidate_state.distance)  # type: ignore
         except (AttributeError, TypeError):
             distance = 2.0
 
-        if len(task.candidates) == 0:
-            raise NoCandidatesFoundException()
-
-        if distance > self.import_threshold:
-            log.debug(
-                f"Best candidate was worse than threshold {distance=} {self.import_threshold=}"
+        best = self.state.get_task_state_for_task_raise(task).best_candidate_state
+        incomplete = best is not None and bool(getattr(best.match, "extra_items", []))
+        no_match = not task.candidates or distance > self.import_threshold or incomplete
+        if no_match and self.get_config_value("import.quiet_fallback", str) == "asis":
+            task_state = self.state.get_task_state_for_task_raise(task)
+            self.candidate_ids[task_state.id] = CandidateChoiceFallback.ASIS
+            reason = (
+                "No metadata match"
+                if not task.candidates
+                else "Metadata match does not cover all tracks"
+                if incomplete
+                else "Match below threshold"
             )
+            log.info("%s; importing with existing tags: %s", reason, task.paths)
+            job_progress.update(
+                force=True,
+                match_policy="existing_tags",
+                fallback_reason=reason,
+                match_score=max(0, 1 - distance) if task.candidates else None,
+            )
+            return
+
+        if not task.candidates:
+            raise NoCandidatesFoundException()
+        if distance > self.import_threshold:
             d = (1 - distance) * 100
             t = (1 - self.import_threshold) * 100
             raise NotImportedException(f"Match below threshold ({d:.0f}% < {t:.0f}%)")
-            # beets would handle this via the task action:
-            task.set_choice(importer.action.SKIP)
-        else:
-            log.info(
-                f"Best candidate was better than threshold, importing to library. {distance=} {self.import_threshold=}"
-            )
+        log.info(
+            "Confident metadata match, importing: distance=%s threshold=%s",
+            distance,
+            self.import_threshold,
+        )
+        job_progress.update(
+            force=True,
+            match_policy="matched",
+            match_score=1 - distance,
+            fallback_reason=None,
+        )
 
 
 class UndoSession(BaseSession):
+    requires_source_path = False
     delete_files: bool
 
     def __init__(
@@ -1058,7 +1106,6 @@ class UndoSession(BaseSession):
             t_state.set_progress(Progress.DELETING)
 
         # Revert the movement of items that beets does during manipulate_files()
-        # TODO: support Move operations (currently we only allow copy)
 
         # HACK: To allow an reimport after an undo, we need to use the old
         # paths of the items. This is a bit hacky, but We did not find
@@ -1082,7 +1129,16 @@ class UndoSession(BaseSession):
         pths: list[Path] = []
         for t_state in self.state.task_states:
             try:
-                delete_from_beets(t_state.id, self.delete_files, self.lib)
+                candidate = t_state.chosen_candidate_state
+                source_paths = {
+                    item.id: old_path
+                    for item, old_path in zip(
+                        candidate.match.mapping, t_state.task.old_paths, strict=True
+                    )
+                }
+                delete_from_beets(
+                    t_state.id, self.delete_files, self.lib, source_paths=source_paths
+                )
             except Exception as e:
                 items = self.lib.items(f"gui_import_id:{t_state.id}")
 
@@ -1126,7 +1182,12 @@ class UndoSession(BaseSession):
 # - revert our session (if possible)
 
 
-def delete_from_beets(task_id: str, delete_files: bool, lib: BeetsLibrary):
+def delete_from_beets(
+    task_id: str,
+    delete_files: bool,
+    lib: BeetsLibrary,
+    source_paths: dict[int, bytes] | None = None,
+):
     """Low-level, delete the items from the beets library."""
 
     # We set a gui_import_id in the beets database this is equal to the session id
@@ -1139,4 +1200,13 @@ def delete_from_beets(task_id: str, delete_files: bool, lib: BeetsLibrary):
 
     with lib.transaction():
         for item in items:
-            item.remove(delete_files)
+            source = (source_paths or {}).get(item.id)
+            if source and not Path(source.decode("utf-8")).exists():
+                # Restore moved sources before removing library records. Keep the
+                # destination as well when the user has disabled file deletion.
+                mkdirall(source)
+                operation = MoveOperation.MOVE if delete_files else MoveOperation.COPY
+                item.move_file(source, operation)
+                item.remove(False)
+            else:
+                item.remove(delete_files)

@@ -113,20 +113,31 @@ async def send_status_update(
     # See /status/update sio endpoint above for how this is handled
     # on the server.
     # By providing the json module via quart, we reuse our custom json encoder.
-    client = socketio.AsyncClient(json=json)
+    client = socketio.AsyncClient(json=json, reconnection=False)
     # FIXME: Static URL is difficult to maintain and testing does not work
     # with this setup. We need to find a way to make this dynamic.
-    await client.connect("ws://127.0.0.1:5001", namespaces=[namespace])
-
-    # We need to use call (instead of emit) as otherwise the event is not emitted
-    # if we close the client immediately after connecting
-    await client.call(
-        status.event,
-        status,
-        namespace=namespace,
-        timeout=5,
-    )
-    await client.disconnect()
+    try:
+        await client.connect(
+            "ws://127.0.0.1:5001", namespaces=[namespace], transports=["websocket"]
+        )
+        # Wait for the acknowledgement before closing the short-lived connection.
+        await client.call(status.event, status, namespace=namespace, timeout=10)
+    except Exception as error:
+        # A notification failure must not abort a media import. The monitor API
+        # provides an independent view of running jobs.
+        log.warning(
+            "Could not send live status update (%s): %s", type(error).__name__, error
+        )
+    finally:
+        try:
+            await client.disconnect()
+        except Exception as error:
+            log.debug("Status client disconnect failed: %s", error)
+        finally:
+            try:
+                await client.shutdown()
+            except Exception as error:
+                log.debug("Status client shutdown failed: %s", error)
 
 
 async def trigger_clear_cache():

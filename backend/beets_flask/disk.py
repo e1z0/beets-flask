@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from functools import lru_cache
 from pathlib import Path
 from typing import (
     Literal,
@@ -24,8 +24,8 @@ from beets.util import bytestring_path
 from cachetools import Cache, TTLCache, cached
 from natsort import os_sorted
 
-from beets_flask.config import get_config
 from beets_flask.dirhash_custom import archive_hash, dirhash_c
+from beets_flask.filesystem import is_ignored, walk_inbox
 from beets_flask.logger import log
 from beets_flask.utility import AUDIO_EXTENSIONS
 
@@ -68,14 +68,22 @@ class FileSystemItem(ABC):
 
 
 def fs_item_from_path(
-    path: Path | str, cache: Cache[str, bytes] | None = None, subdirs: bool = True
+    path: Path | str,
+    cache: Cache[str, bytes] | None = None,
+    subdirs: bool = True,
+    music_only: bool = False,
 ) -> File | Folder | Archive:
     """Create a _specific_ FileSystemItem from a path."""
     if isinstance(path, str):
         path = Path(path)
 
     if path.is_dir():
-        return Folder.from_path(path, cache=cache, subdirs=subdirs)
+        return Folder.from_path(
+            path, cache=cache, subdirs=subdirs, music_only=music_only
+        )
+    elif is_audio_file(path):
+        # Archive sniffers can mistake padded audio headers for an empty TAR.
+        return File.from_path(path, cache=cache)
     elif is_archive_file(path):
         return Archive.from_path(path, cache=cache)
     else:
@@ -112,10 +120,9 @@ class Folder(FileSystemItem):
         path: Path | str,
         cache: Cache[str, bytes] | None = None,
         subdirs=True,
+        music_only: bool = False,
     ) -> Folder:
         """Create a Folder object from a path."""
-
-        ignore_globs = get_config().ignore_globs
 
         if isinstance(path, str):
             path = Path(path)
@@ -135,35 +142,36 @@ class Folder(FileSystemItem):
         # we need to fill top down but iterate buttom up
         lookup: dict[str, Folder] = dict()
 
-        # Iterate over all directories from bottom to top
-        for dirpath, dirnames, filenames in os.walk(path, topdown=False):
-            if _matches_patterns(os.path.basename(dirpath), ignore_globs):
-                continue
-
-            # Skip ignored files
-            # TODO: I think we could optimize this by
-            # compiling to regex
-            _dirnames = filter(
-                lambda d: not _matches_patterns(d, ignore_globs), dirnames
-            )
-            _filenames = filter(
-                lambda f: not _matches_patterns(f, ignore_globs), filenames
-            )
+        # Prune ignored trees before descending, then build children bottom-up.
+        for dirpath, dirnames, filenames in reversed(list(walk_inbox(path))):
+            _dirnames = dirnames
+            _filenames = filenames
 
             # As we iterate from bottom to top, we can access the elements from
             # the lookup table as they are already created
             children: list[FileSystemItem] = [
                 lookup[os.path.join(dirpath, sub_dir)]
                 for sub_dir in os_sorted(_dirnames)
+                if os.path.join(dirpath, sub_dir) in lookup
             ]
 
             # Add all files to children
             for filename in os_sorted(_filenames):
                 full_path = os.path.join(dirpath, filename)
+                if music_only and not (
+                    is_audio_file(full_path) or archive_has_audio(full_path)
+                ):
+                    continue
                 # Here, we know this not a folder, so we can use fs_item_from_path.
-                children.append(
-                    fs_item_from_path(path=os.path.abspath(full_path), cache=cache)
-                )
+                try:
+                    children.append(
+                        fs_item_from_path(path=os.path.abspath(full_path), cache=cache)
+                    )
+                except OSError as error:
+                    log.warning("Skipping unreadable file %s: %s", full_path, error)
+
+            if music_only and not children and dirpath != str(path):
+                continue
 
             # Add current directory to lookup
             lookup[dirpath] = Folder(
@@ -227,6 +235,60 @@ def is_archive_file(path: Path | str) -> bool:
     return ArchiveImportTask.is_archive(str(path))
 
 
+def is_audio_file(path: Path | str) -> bool:
+    """Recognize supported audio filename extensions, excluding video containers."""
+    return Path(path).suffix.lower().lstrip(".") in AUDIO_EXTENSIONS
+
+
+def archive_has_audio(path: Path | str) -> bool:
+    """Check archive member names without extracting files."""
+    try:
+        path = Path(path)
+        if path.suffix.lower() not in {
+            ".zip",
+            ".tar",
+            ".gz",
+            ".bz2",
+            ".xz",
+            ".rar",
+            ".7z",
+            ".tgz",
+            ".tbz2",
+            ".txz",
+        }:
+            return False
+        stat = path.stat()
+        return _archive_has_audio(str(path), stat.st_size, stat.st_mtime_ns)
+    except (OSError, ValueError) as error:
+        log.debug("Cannot inspect music archive %s: %s", path, error)
+        return False
+
+
+@lru_cache(maxsize=1024)
+def _archive_has_audio(path: str, size: int, mtime_ns: int) -> bool:
+    # Size and modification time invalidate cached archive inventories.
+    try:
+        for path_test, handler in ArchiveImportTask.handlers:
+            if not path_test(path):
+                continue
+            with handler(path, mode="r") as archive:
+                if hasattr(archive, "namelist"):
+                    names = archive.namelist()
+                elif hasattr(archive, "getnames"):
+                    names = archive.getnames()
+                else:
+                    return False
+                return any(
+                    is_audio_file(name)
+                    and not name.endswith(("/", "\\"))
+                    and not is_ignored(name)
+                    for name in names
+                )
+    except Exception as error:
+        log.debug("Cannot inspect music archive %s: %s", path, error)
+    return False
+
+
 @dataclass
 class File(FileSystemItem):
     def __init__(self, full_path: str):
@@ -271,7 +333,7 @@ def path_to_folder(root_dir: Path | str, subdirs=True) -> Folder:
         dict: The nested dict structure.
     """
 
-    return Folder.from_path(root_dir, subdirs=subdirs)
+    return Folder.from_path(root_dir, subdirs=subdirs, music_only=True)
 
 
 def album_folders_from_track_paths(
@@ -295,12 +357,20 @@ def album_folders_from_track_paths(
     folders_to_check: set[Path] = set()
     album_folders: set[Path] = set()
     for path in track_paths:
+        if is_ignored(path):
+            continue
         # FIXME: For backwards compatibility, we allow a string as input
         if isinstance(path, str):
             path = Path(path)
 
+        # Move imports remove the original files before watchdog events are
+        # handled. A vanished track is not a directory to recurse into.
+        if not path.exists():
+            continue
+
         if is_archive_file(path):
-            album_folders.add(path.resolve())
+            if archive_has_audio(path):
+                album_folders.add(path.resolve())
         elif path.is_file():
             folders_to_check.add(path.parent.resolve())
         else:
@@ -339,16 +409,9 @@ def is_album_folder(path: Path | str):
     Except in tests, we dont use this function yet.
     Its logic is duplicated in `all_album_folders`. (We should consolidate.)
     """
-    if isinstance(path, str):
-        path = Path(path).absolute()
-    if is_archive_file(path):
-        return True
-    for paths, items in albums_in_dir(bytestring_path(path)):
-        if all(is_archive_file(i.decode("utf-8")) for i in items):
-            continue
-        if str(path).encode("utf-8") in paths:
-            return True
-    return False
+    path = Path(path).resolve()
+    root = path.parent if is_archive_file(path) else path
+    return path in all_album_folders(root, subdirs=True)
 
 
 def all_album_folders(root_dir: Path | str, subdirs: bool = False) -> list[Path]:
@@ -372,18 +435,30 @@ def all_album_folders(root_dir: Path | str, subdirs: bool = False) -> list[Path]
     if isinstance(root_dir, str):
         root_dir = Path(root_dir)
 
+    if is_ignored(root_dir):
+        return []
+
     folders: list[bytes] = []
     for paths, items in albums_in_dir(bytestring_path(root_dir.absolute())):
-        # Our choice on handling archives:
-        # - archives are always simple albums. no multi-disc logic supported,
-        #   all discs need to be _inside_ the archive.
-        # - if a folder contains only archives, it will never be considered an
-        #   album folder
-        # - if a folder contains a mix of archives and music files, it will be
-        #   considered an album folder (as we think archives might be metadata or additional files e.g. cover art)
+        items = [item for item in items if not is_ignored(os.fsdecode(item))]
+        audio = [item for item in items if is_audio_file(os.fsdecode(item))]
+        if not audio:
+            folders.extend(
+                item for item in items if archive_has_audio(os.fsdecode(item))
+            )
+            continue
 
-        if all(is_archive_file(i.decode("utf-8")) for i in items):
-            folders.extend(items)
+        # Beets groups multidisc directories before reading their media. Only
+        # retain directories containing audio, including their album parent.
+        paths = [
+            directory
+            for directory in paths
+            if any(
+                Path(os.fsdecode(item)).is_relative_to(os.fsdecode(directory))
+                for item in audio
+            )
+        ]
+        if not paths:
             continue
 
         if subdirs:
@@ -402,7 +477,7 @@ def all_album_folders(root_dir: Path | str, subdirs: bool = False) -> list[Path]
             else:
                 folders.append(paths[0])
 
-    return [Path(f.decode("utf-8")) for f in folders]
+    return [Path(os.fsdecode(f)) for f in folders if not is_ignored(os.fsdecode(f))]
 
 
 def is_within_multi_dir(path: Path | str) -> bool:
@@ -427,41 +502,36 @@ def is_within_multi_dir(path: Path | str) -> bool:
     return False
 
 
+def _directory_stats(path: Path, *, size: bool) -> int:
+    """Measure accessible entries without invoking platform-specific commands."""
+    try:
+        root_stat = path.stat()
+        total = root_stat.st_size if size else 1
+        if not path.is_dir():
+            return total
+        for root, dirs, files in walk_inbox(path):
+            for name in [*dirs, *files]:
+                try:
+                    stat = (Path(root) / name).lstat()
+                    total += stat.st_size if size else 1
+                except OSError as error:
+                    log.warning("Skipping unreadable entry %s: %s", name, error)
+        return total
+    except OSError as error:
+        log.warning("Cannot measure directory %s: %s", path, error)
+        return -1
+
+
 @cached(cache=TTLCache(maxsize=1024, ttl=60), info=True)
 def dir_size(path: Path) -> int:
-    """Size of a dir in bytes, including content."""
-    try:
-        result = subprocess.run(
-            ["du", "-sb", str(path.resolve())],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        size = int(result.stdout.split()[0])
-        return size
-    except Exception as e:
-        # this happens e.g. if the directory does not exist.
-        log.error(e)
-        return -1
+    """Return the apparent size of accessible, non-ignored directory content."""
+    return _directory_stats(path, size=True)
 
 
 @cached(cache=TTLCache(maxsize=1024, ttl=60), info=True)
 def dir_files(path: Path) -> int:
-    """Count the number of files in a directory."""
-    try:
-        result = subprocess.run(
-            [f"find {str(path.resolve())} | wc -l"],
-            capture_output=True,
-            text=True,
-            check=True,
-            shell=True,
-        )
-        count = int(result.stdout)
-        return count
-    except Exception as e:
-        # this happens e.g. if the directory does not exist.
-        log.error(e)
-        return -1
+    """Count accessible, non-ignored entries, including the root directory."""
+    return _directory_stats(path, size=False)
 
 
 def clear_cache():

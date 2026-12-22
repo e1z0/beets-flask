@@ -9,12 +9,14 @@ from beets.ui import _open_library
 from beets_flask.config.beets_config import get_config
 from beets_flask.database import setup_database
 from beets_flask.logger import log
+from beets_flask.sqlite import enable_wal
 
 if __name__ == "__main__":
     log.debug("Launching database init worker")
 
     # ensue beets own db is created
     config = get_config()
+    enable_wal(config["library"].as_filename())
     _open_library(config)
 
     # ensure beets-flask db is created

@@ -103,7 +103,7 @@ def s_base(tmpdir_factory):
     # Archive, needs to be an actual zip file, just touching is not enough for the beets' internal archive detection
     os.makedirs(os.path.join(base, "artist/archive"))
     with zipfile.ZipFile(os.path.join(base, "artist/archive/foo.zip"), "w") as _zipf:
-        pass
+        _zipf.writestr("album/track.mp3", b"music")
 
     # Dir with archive and music files
     os.makedirs(os.path.join(base, "artist/archive_and_music"))
@@ -390,7 +390,7 @@ def test_from_path_ignores_files_and_folders(tmp_dir_with_ignored_items):
     ignore_patterns = ["*.tmp", ".*", "*~", "temp_*"]
 
     # Patch the get_config function to return our test ignore patterns
-    with mock.patch("beets_flask.disk.get_config") as mock_get_config:
+    with mock.patch("beets_flask.config.get_config") as mock_get_config:
         mock_get_config.return_value = AttrDict(
             {
                 "ignore_globs": ignore_patterns,
@@ -434,7 +434,7 @@ def test_from_path_ignores_nested_items(tmpdir):
     # Mock the config to return specific ignore patterns
     ignore_patterns = ["*.tmp", ".*"]
 
-    with mock.patch("beets_flask.disk.get_config") as mock_get_config:
+    with mock.patch("beets_flask.config.get_config") as mock_get_config:
         mock_get_config.return_value = AttrDict(
             {
                 "ignore_globs": ignore_patterns,
@@ -455,3 +455,139 @@ def test_from_path_ignores_nested_items(tmpdir):
         assert any(
             os.path.basename(c.full_path) == "normal_file.txt" for c in folder.walk()
         )
+
+
+@pytest.mark.parametrize("name", ["#recycle", "@eaDir", "@SynoEAStream"])
+def test_synology_folders_are_pruned_and_do_not_affect_hash(tmp_path, name):
+    from beets_flask.disk import dir_files, dir_size
+
+    (tmp_path / "track.mp3").write_bytes(b"music")
+    original_hash = Folder.from_path(tmp_path).hash
+    ignored = tmp_path / name / "album"
+    ignored.mkdir(parents=True)
+    (ignored / "deleted.mp3").write_bytes(b"recycled music")
+    real_scandir = os.scandir
+
+    def guarded_scandir(path):
+        assert name not in Path(path).parts, "Ignored directory must never be scanned"
+        return real_scandir(path)
+
+    with mock.patch("os.scandir", side_effect=guarded_scandir):
+        folder = Folder.from_path(tmp_path)
+        assert folder.hash == original_hash
+        assert [child.path.name for child in folder.children] == ["track.mp3"]
+        assert dir_files(tmp_path) == 2
+        assert dir_size(tmp_path) == tmp_path.stat().st_size + 5
+
+
+def test_unreadable_subdirectory_does_not_break_tree_or_stats(tmp_path):
+    from beets_flask.disk import dir_files, dir_size
+
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    (tmp_path / "track.mp3").write_bytes(b"music")
+    real_scandir = os.scandir
+
+    def denied_scandir(path):
+        if Path(path) == blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    with mock.patch("os.scandir", side_effect=denied_scandir):
+        folder = Folder.from_path(tmp_path)
+        assert [child.path.name for child in folder.children] == ["track.mp3"]
+        assert dir_files(tmp_path) == 3
+        assert dir_size(tmp_path) > 0
+
+
+def test_stats_handle_shell_characters_and_missing_paths(tmp_path):
+    from beets_flask.disk import dir_files, dir_size
+
+    root = tmp_path / "music ' ; $(invalid command)"
+    root.mkdir()
+    (root / "track.mp3").write_bytes(b"music")
+    assert dir_files(root) == 2
+    assert dir_size(root) == root.stat().st_size + 5
+    assert dir_size(root / "missing") == -1
+    assert dir_files(root / "missing") == -1
+
+
+def test_music_only_tree_hides_unrelated_files_and_directories(tmp_path):
+    from beets_flask.disk import all_album_folders, path_to_folder
+
+    music = tmp_path / "artist" / "album"
+    music.mkdir(parents=True)
+    (music / "track.M4A").touch()
+    (music / "track.WAV").touch()
+    (music / "cover.jpg").touch()
+    (music / "video.mp4").touch()
+    movies = tmp_path / "movies"
+    movies.mkdir()
+    (movies / "movie.mkv").touch()
+    (tmp_path / "readme.txt").touch()
+    (tmp_path / "empty").mkdir()
+    with zipfile.ZipFile(tmp_path / "music.zip", "w") as archive:
+        archive.writestr("album/track.flac", b"music")
+    with zipfile.ZipFile(tmp_path / "video.zip", "w") as archive:
+        archive.writestr("movie.mp4", b"video")
+    folder = path_to_folder(tmp_path)
+    relative = {item.path.relative_to(tmp_path).as_posix() for item in folder.walk()}
+    assert relative == {
+        ".",
+        "artist",
+        "artist/album",
+        "artist/album/track.M4A",
+        "artist/album/track.WAV",
+        "music.zip",
+    }
+    albums = all_album_folders(tmp_path)
+    assert music in albums
+    assert tmp_path / "music.zip" in albums
+    assert movies not in albums
+    assert tmp_path / "video.zip" not in albums
+
+
+def test_archive_audio_inventory_updates_when_archive_changes(tmp_path):
+    from beets_flask.disk import album_folders_from_track_paths, archive_has_audio
+
+    path = tmp_path / "download.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("video.mp4", b"video")
+        archive.writestr("#recycle/track.mp3", b"ignored")
+    assert not archive_has_audio(path)
+    assert album_folders_from_track_paths([path]) == []
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("album/track.mp3", b"music")
+    assert archive_has_audio(path)
+    assert album_folders_from_track_paths([path]) == [path]
+
+
+def test_audio_extensions_take_precedence_over_archive_sniffing(tmp_path):
+    import tarfile
+
+    from beets_flask.disk import (
+        File,
+        fs_item_from_path,
+        is_archive_file,
+        path_to_folder,
+    )
+
+    path = tmp_path / "padded.mp3"
+    with tarfile.open(path, "w"):
+        pass
+    assert is_archive_file(path)
+    assert isinstance(fs_item_from_path(path), File)
+    assert path_to_folder(tmp_path).children[0].type == "file"
+
+
+def test_removed_import_sources_are_not_scanned(tmp_path):
+    from beets_flask.disk import album_folders_from_track_paths
+
+    with mock.patch("beets_flask.disk.all_album_folders") as scan:
+        assert (
+            album_folders_from_track_paths(
+                [tmp_path / "moved.mp3", str(tmp_path / "removed-album")]
+            )
+            == []
+        )
+        scan.assert_not_called()

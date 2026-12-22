@@ -104,7 +104,7 @@ async def get_folder():
         try:
             folder_path = Path(folder_path).resolve()
             # If the path is absolute, we can create the folder directly
-            _folder = fs_item_from_path(folder_path, subdirs=False)
+            _folder = fs_item_from_path(folder_path, subdirs=False, music_only=True)
             assert isinstance(_folder, (Folder, Archive)), (
                 "Path must be a folder or archive"
             )

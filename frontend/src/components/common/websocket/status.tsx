@@ -14,13 +14,28 @@ import { type QueryClient } from '@tanstack/react-query';
 import { queryClient } from '@/api/common';
 import { invalidateSession, statusQueryOptions } from '@/api/session';
 import { StatusSocket } from '@/api/websocket';
-import { FileSystemUpdate, FolderStatusUpdate } from '@/pythonTypes';
+import {
+    FileSystemUpdate,
+    FolderStatus,
+    FolderStatusUpdate,
+} from '@/pythonTypes';
 
 import useSocket from './useSocket';
 interface StatusContextI {
     isConnected: boolean;
     socket: StatusSocket | null;
 }
+
+const libraryQueryKeys = new Set([
+    'libraryStats',
+    'items',
+    'item',
+    'albums',
+    'album',
+    'recentAlbums',
+    'artists',
+    'artist',
+]);
 
 const StatusContext = createContext<StatusContextI | null>(null);
 
@@ -49,7 +64,7 @@ export function StatusContextProvider({
                     let folderIndex = n.findIndex((folder) => {
                         return folder.hash === updateData.hash;
                     });
-                    if (folderIndex !== -1) {
+                    if (folderIndex === -1) {
                         // Try by path if we did not find it by hash
                         folderIndex = n.findIndex((folder) => {
                             return folder.path === updateData.path;
@@ -68,6 +83,17 @@ export function StatusContextProvider({
             invalidateSession(updateData.hash, updateData.path, false).catch(
                 console.error
             );
+
+            if (
+                [FolderStatus.IMPORTED, FolderStatus.DELETED].includes(
+                    updateData.status
+                )
+            ) {
+                void client.invalidateQueries({
+                    predicate: (query) =>
+                        libraryQueryKeys.has(String(query.queryKey[0])),
+                });
+            }
         }
 
         async function handleFileSystemUpdate(updateData: FileSystemUpdate) {
@@ -77,10 +103,23 @@ export function StatusContextProvider({
             });
         }
 
+        function handleReconnect() {
+            // Refresh changes that finished while the browser was disconnected.
+            void client.invalidateQueries({
+                predicate: (query) =>
+                    libraryQueryKeys.has(String(query.queryKey[0])) ||
+                    ['session', 'inbox', 'status'].includes(
+                        String(query.queryKey[0])
+                    ),
+            });
+        }
+
+        socket.on('connect', handleReconnect);
         socket.on('folder_status_update', handleFolderStatusUpdate);
         socket.on('file_system_update', handleFileSystemUpdate);
 
         return () => {
+            socket.off('connect', handleReconnect);
             socket.off('folder_status_update', handleFolderStatusUpdate);
             socket.off('file_system_update', handleFileSystemUpdate);
         };

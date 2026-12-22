@@ -2,11 +2,12 @@ from contextlib import contextmanager
 from functools import wraps
 
 from quart import Quart
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session, scoped_session, sessionmaker
 
 from beets_flask.config import get_flask_config
 from beets_flask.logger import log
+from beets_flask.sqlite import SQLITE_BUSY_TIMEOUT
 
 from .models import Base
 
@@ -48,7 +49,24 @@ def __setup_factory():
     global engine
     global session_factory
 
-    engine = create_engine(get_flask_config()["DATABASE_URI"])
+    uri = get_flask_config()["DATABASE_URI"]
+    sqlite = uri.startswith("sqlite:")
+    engine = create_engine(
+        uri, connect_args={"timeout": SQLITE_BUSY_TIMEOUT} if sqlite else {}
+    )
+    if sqlite:
+        file_database = engine.url.database not in (None, "", ":memory:")
+
+        @event.listens_for(engine, "connect")
+        def sqlite_settings(connection, connection_record):
+            cursor = connection.cursor()
+            try:
+                cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT * 1000}")
+                if file_database:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+            finally:
+                cursor.close()
+
     session_factory = scoped_session(sessionmaker(bind=engine, expire_on_commit=False))
 
 

@@ -106,3 +106,120 @@ async def reset_database():
     _reset_database()
 
     return {"status": "success"}
+
+
+@monitor_bp.route("/activity", methods=["GET"])
+async def get_activity():
+    """Return bounded, inexpensive live activity and queue ETA snapshots."""
+    import math
+    import time
+
+    from beets_flask.job_progress import snapshot
+
+    now = time.time()
+    workers = Worker.all(connection=redis_conn)
+    active = []
+    recent = []
+    queue_summaries = []
+
+    def describe(job, queue_name):
+        progress = snapshot(job)
+        if job.get_status(refresh=False) == "failed":
+            progress["stage"] = "Failed"
+        return {
+            "job_id": job.id,
+            "queue": queue_name,
+            "folder": job.meta.get("folder_path"),
+            "kind": job.meta.get("job_kind", queue_name),
+            "status": job.get_status(refresh=False),
+            "started_at": job.started_at.isoformat() if job.started_at else None,
+            "ended_at": job.ended_at.isoformat() if job.ended_at else None,
+            "progress": progress,
+            "error": job.meta.get("progress", {}).get("error")
+            or (job.exc_info.splitlines()[-1] if job.exc_info else None),
+        }
+
+    for queue in queues:
+        running = [
+            job
+            for job in Job.fetch_many(
+                queue.started_job_registry.get_job_ids(), connection=redis_conn
+            )
+            if job
+        ]
+        # Negative offsets retrieve only the latest registry entries.
+        finished = [
+            job
+            for job in Job.fetch_many(
+                queue.finished_job_registry.get_job_ids(start=-20, end=-1),
+                connection=redis_conn,
+            )
+            if job
+        ]
+        failed = [
+            job
+            for job in Job.fetch_many(
+                queue.failed_job_registry.get_job_ids(start=-5, end=-1),
+                connection=redis_conn,
+            )
+            if job
+        ]
+        active.extend(describe(job, queue.name) for job in running)
+        recent.extend(describe(job, queue.name) for job in [*finished[-5:], *failed])
+        durations = [
+            (job.ended_at - job.started_at).total_seconds()
+            for job in finished
+            if job.started_at
+            and job.ended_at
+            and not job.meta.get("progress", {}).get("error")
+        ]
+        durations = [value for value in durations if value > 0]
+        average = sum(durations) / len(durations) if len(durations) >= 3 else None
+        capacity = max(1, sum(queue.name in worker.queue_names() for worker in workers))
+        remaining_work = None
+        if average is not None:
+            remaining_work = queue.count * average + sum(
+                max(average * 0.1, average - (now - job.started_at.timestamp()))
+                if job.started_at
+                else average
+                for job in running
+            )
+        queue_summaries.append(
+            {
+                "name": queue.name,
+                "queued": queue.count,
+                "active": len(running),
+                "finished": queue.finished_job_registry.count,
+                "failed": queue.failed_job_registry.count,
+                "workers": sum(
+                    queue.name in worker.queue_names() for worker in workers
+                ),
+                "average_job_seconds": average,
+                "eta_seconds": math.ceil(remaining_work / capacity)
+                if remaining_work is not None
+                else None,
+                "eta_samples": len(durations),
+            }
+        )
+    recent.sort(
+        key=lambda job: job["ended_at"] or job["started_at"] or "", reverse=True
+    )
+    return {
+        "updated_at": now,
+        "queues": queue_summaries,
+        "active": active,
+        "recent": recent[:12],
+        "workers": [
+            {
+                "name": worker.name,
+                "state": worker.get_state(),
+                "queues": worker.queue_names(),
+                "successful": worker.successful_job_count,
+                "failed": worker.failed_job_count,
+                "heartbeat": worker.last_heartbeat.isoformat()
+                if worker.last_heartbeat
+                else None,
+            }
+            for worker in workers
+        ],
+    }

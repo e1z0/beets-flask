@@ -5,6 +5,9 @@ from re import Pattern
 
 from cachetools import Cache
 
+from beets_flask.filesystem import is_ignored
+from beets_flask.logger import log
+
 
 def dirhash_c(
     dirname: str | Path,
@@ -35,7 +38,16 @@ def dirhash_c(
     hash = md5()
 
     # Hash for each entry in the directory
-    for entry in os.scandir(dirname):
+    try:
+        with os.scandir(dirname) as entries:
+            entries = sorted(entries, key=lambda entry: entry.name)
+    except OSError as error:
+        log.warning("Skipping unreadable directory %s: %s", dirname, error)
+        return hash.digest()
+
+    for entry in entries:
+        if is_ignored(entry.path) or entry.is_symlink():
+            continue
         if entry.is_dir():
             hash.update(dirhash_c(entry.path, cache, filter_regex))
         else:
@@ -43,14 +55,17 @@ def dirhash_c(
             if filter_regex is not None and not filter_regex.match(entry.name):
                 continue
 
-            fs = os.stat(entry.path)
+            try:
+                fs = os.stat(entry.path)
+            except OSError as error:
+                log.warning("Skipping unreadable file %s: %s", entry.path, error)
+                continue
             hash.update(fs.st_size.to_bytes(8, byteorder="big"))
             hash.update(fs.st_ino.to_bytes(8, byteorder="big"))
             hash.update(str(fs.st_mtime).encode())
             hash.update(entry.name.encode())
 
     # dirstats
-    fs = os.stat(dirname)
     hash.update(dirname.encode())
     # hash.update(fs.st_size.to_bytes(8, byteorder="big"))
     # hash.update(fs.st_ino.to_bytes(8, byteorder="big"))

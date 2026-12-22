@@ -95,7 +95,7 @@ This is useful to exclude temporary files or other unwanted files from being sho
 
 If not set, this will default to the [`ignore`](https://docs.beets.io/en/stable/reference/config.html#ignore) config from the `beets/config.yaml` file.
 
-To show all files in the inbox (independent of which files beets will copy) set this to an empty list `[]`.
+The inbox shows audio files, archives containing audio, and their parent folders. Videos, unrelated files, and folders without music are hidden. Set this to an empty list `[]` to disable additional filename ignore patterns. Synology housekeeping directories (`#recycle`, `@eaDir`, and `@SynoEAStream`) are always excluded from inbox trees, hashes, statistics, and automatic imports. Unreadable entries are skipped with a warning.
 
 ```yaml
 # beets-flask/config.yaml
@@ -194,3 +194,52 @@ environment:
 ```
 
 This will allow the beets-flask container to delete and manage those files via the web UI.
+
+### Moving imported music
+
+Set these options in `/config/beets/config.yaml` to move imported tracks into your
+library instead of leaving copies in the inbox:
+
+```yaml
+directory: /volume1/Multimedia/Music
+import:
+    move: yes
+    copy: no
+```
+
+Both the inbox and destination must be writable container mounts. Changes apply
+to future imports; files left behind by previous copy imports are not removed.
+
+
+### Automatic import with existing-tag fallback
+
+For a complete inbox import, accept confident matches and keep existing tags for
+weak or missing matches instead of stopping the album:
+
+```yaml
+match:
+    strong_rec_thresh: 0.15 # accept 85% similarity or better
+import:
+    quiet_fallback: asis
+    group_albums: yes
+    duplicate_action: keep
+```
+
+An inbox with `autotag: auto` and `auto_threshold: null` uses this threshold.
+`quiet_fallback: skip` retains the previous behavior of stopping for review.
+Fallback imports skip automatic enrichment plugins so they retain existing tags.
+`keep` retains alternate recordings instead of replacing an existing album.
+
+
+### Live processing status
+
+The home page and `/debug/jobs` show the current album/file, metadata and plugin
+stages, audio files read, files processed, tags written, skipped unreadable files,
+queue lengths, worker states, and recent results. Updates refresh automatically.
+Progress is stored in Redis job metadata, without writing SQLite for each file.
+
+File counts and percentages describe the current job/album or file-processing
+phase. Queue counts describe jobs still waiting or running. Phase ETAs use measured
+file-processing times; queue ETAs appear after at least three recent jobs finish.
+Online metadata lookups and plugin work have variable durations, so their stage
+and elapsed time are shown without a fabricated percentage or ETA.

@@ -11,6 +11,7 @@ import {
     InboxStatsCard,
     LibraryStatsCard,
 } from '@/components/frontpage/statsCard';
+import { ProcessingStatus } from '@/components/monitor/processingStatus';
 
 /* ------------------------------ Route layout ------------------------------ */
 
@@ -49,6 +50,7 @@ function Index() {
             })}
         >
             <Hero />
+            <ProcessingStatus />
             <Box
                 sx={{
                     display: 'flex',
